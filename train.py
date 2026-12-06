@@ -40,7 +40,7 @@ stage = {"exploration": True, "training": False, "testing": False}
 env_name = 'Humanoid-v4'
 
 
-pre_valid = False # testing models when loaded
+pre_valid = False# testing models when loaded
 env = gym.make(env_name)
 env_test = gym.make(env_name)
 env_valid = gym.make(env_name, render_mode="human")
@@ -189,7 +189,7 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
     for episode in range(start_episode, episodes+1):
 
         if total_steps>=3000000: break
-            
+
         Return = 0.0     
         state = env.reset()[0]
         
@@ -216,12 +216,24 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
                 log_file.write(str(total_steps) + "," + str(round(test_return, 2)) + "\n")
                 print("end of testing")
 
-
+            
             action = algo.select_action(state,  active=True, test=stage["testing"]) 
             next_state, reward, done, truncated, info = env.step(action)
             if not stage["testing"]: algo.nets.replay_buffer.add(state, action, reward, next_state, done)
             if stage["training"]: algo.update()
+            """
+            action = algo.select_action(state,  active=True, test=stage["testing"]) 
+            t0 = time.perf_counter()
+            next_state, reward, done, truncated, info = env.step(action)
+            t_env = time.perf_counter()
 
+            if not stage["testing"]: algo.nets.replay_buffer.add(state, action, reward, next_state, done)
+            t_rb = time.perf_counter()
+
+            if stage["training"]: algo.update()
+            t_gpu = time.perf_counter()
+            print(f"Env: {(t_env - t0)*1000:.2f}ms | Buffer: {(t_rb - t_env)*1000:.2f}ms | Train: {(t_gpu - t_rb)*1000:.2f}ms")  
+            """
 
             Return += reward
             if done: break
@@ -235,10 +247,10 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
 
         if stage["training"]:
             action, scale, beta, q_ema, q_std = algo.info()
-            print(f"Ep {episode}: Rtrn = {Return:.2f}, Avg300 = {average_reward:.2f}| q_ema = {q_ema:.2f}| q_std = {q_std:.4f} | scale = {scale:.4f} | beta = {beta:.4f} |  ep steps = {steps} | total_steps = {total_steps}") 
-            log_file.write_opt(str(episode) + "," + str(round(Return, 2)) + "," + str(round(q_std, 4)) + "," + str(round(q_ema, 4)) + "," + str(round(scale, 4)) + "\n")
+            print(f"E {episode:>5}: "f"R:{Return:>8.2f}, R_:{average_reward:>8.2f} | "f"q_ema:{q_ema:>7.2f} q_std:{q_std:>7.4f} | "f"s:{scale:>7.4f} b:{beta:>7.4f} | "f"t:{steps:>4} T:{total_steps:>7}")
+            log_file.write_opt(f"{episode},{round(Return, 2)},{round(q_std, 4)},{round(q_ema, 4)},{round(scale, 4)}\n")
         else:
-            print(f"Ep {episode}: Rtrn = {Return:.2f}, Avg300 = {average_reward:.2f}| ep steps = {steps} | total_steps = {total_steps}") 
+            print(f"E {episode:>5}: "f"R:{Return:>8.2f}, R_:{average_reward:>8.2f} | "f"t:{steps:>4} T:{total_steps:>7}")
 
     return np.mean(episode_return).item()
 
