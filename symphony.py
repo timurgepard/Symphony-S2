@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import math
 import torch.jit as jit
-from runtime import Adam, ReHSE, ReHAE, FourierSeries, FeedForward, HolyTrinity, Swaddling
+from runtime import Adam, ReHSE, ReHAE, FourierSeries, FeedForward, HolyTrinity, Swaddling, LayerNormFrame, GradientDropoutFrame
 
 # global constants:
 phi = (math.sqrt(5)+1)/2 #1.618...
@@ -14,26 +14,47 @@ phi_ = 1/phi #0.618...
 #==============================================================================================
 #==============================================================================================
 
-    
 
 
 class FeatureExtractor(jit.ScriptModule):
-    def __init__(self, state_dim, h_dim, z_dim):
+    def __init__(self, state_dim, action_dim, h_dim, z_dim, drop):
         super(FeatureExtractor, self).__init__()
 
 
         self.z = FourierSeries(state_dim, h_dim, z_dim)
-        self.norm = nn.RMSNorm(state_dim + z_dim)
+        self.rn = nn.RMSNorm(state_dim + z_dim)
+
+
+        self.ln = LayerNormFrame(state_dim + action_dim + z_dim, h_dim)
+
+        self.f = FourierSeries(h_dim, h_dim, z_dim)
+
+        self.f_out = GradientDropoutFrame(drop, z_dim, 1)
+
+        
 
 
     @jit.script_method
     def sz(self, s):
-        return self.norm(torch.cat([s, self.z(s)], dim=-1))
+        return self.rn(torch.cat([s, self.z(s)], dim=-1))
 
 
     @jit.script_method
     def sza(self, s, a):
-        return torch.cat([self.sz(s), a], dim=-1)
+        return self.ln(torch.cat([self.sz(s), a], dim=-1))
+
+    @jit.script_method
+    def szaf(self, sza):
+        with torch.no_grad(): f = self.f(sza)
+        return torch.cat([sza, f], dim=-1)
+
+
+    @jit.script_method
+    def szaf(self, s, a):
+        sz = self.rn(torch.cat([s, self.z(s)], dim=-1))
+        sza = self.ln(torch.cat([sz, a], dim=-1))
+        with torch.no_grad(): f = self.f(sza)
+        return torch.cat([sza, f], dim=-1)
 
 
 
@@ -41,55 +62,67 @@ class FeatureExtractor(jit.ScriptModule):
 
 # jit.ScriptModule -> JIT C++ graph
 class Actor(jit.ScriptModule):
-    def __init__(self, state_dim, h_dim, action_dim, drop=True):
+    def __init__(self, state_dim, z_dim, h_dim, action_dim, drop=True):
         super().__init__()
 
         self.action_dim = action_dim
-        self.Adam = FeedForward(state_dim, h_dim, 3*action_dim, drop)
+
+        self.ln = LayerNormFrame(state_dim + z_dim, h_dim)
+
+        self.Adam = FeedForward(h_dim, h_dim, 3*action_dim, drop)
 
 
     @jit.script_method
     def forward(self, x):
-        A, S, B = torch.tanh(self.Adam(x)/2).chunk(3, dim=-1)
+        A, S, B = torch.tanh(self.Adam(self.ln(x))/2).chunk(3, dim=-1)
         return A, S.abs(), B.abs()
 
 
 
 class Critic(jit.ScriptModule):
-    def __init__(self, state_action_z_dim: int, h_dim: int, q_dist: int, drop: bool = True):
+    def __init__(self, state_dim: int, action_dim:int, z_dim: int, h_dim: int, q_dist: int, drop: bool = True):
         super().__init__()
         q_nodes = q_dist // 3
 
-        self.God = HolyTrinity(state_action_z_dim, h_dim, q_nodes, drop)
+        self.fe = FeatureExtractor(state_dim, action_dim, h_dim, z_dim, drop)
+
+        self.God = HolyTrinity(h_dim + z_dim, h_dim, q_nodes, drop)
+
+    
+    @jit.script_method
+    def direct(self, state, action):
+        sza = self.fe.sza(state, action)
+        f = self.fe.f(sza)
+        return self.God((torch.cat([sza, f.detach()], dim=-1))), self.fe.f_out(f)
 
 
     @jit.script_method
-    def forward(self, x):
-        x3d = x.unsqueeze(0).expand(3, -1, -1)
-        # (3, batch, q_nodes) -> (batch, 3, q_nodes) -> (batch, q_dist)
-        return self.God(x3d).transpose(0, 1).reshape(x.size(0), -1)
+    def forward(self, state, action):
+        return self.God(self.fe.szaf(state, action))
+
+
 
 # jit.ScriptModule -> JIT C++ graph
 class ActorCritic(jit.ScriptModule):
     def __init__(self, state_dim, action_dim, h_dim, alpha, q_dist, max_action, drop=True):
         super().__init__()
 
-        z_dim = h_dim//12
+        z_dim = state_dim//8
 
-        self.fe = FeatureExtractor(state_dim, h_dim, z_dim)
+       
 
-        self.actor = Actor(state_dim + z_dim, h_dim, action_dim, drop)
+        self.actor = Actor(state_dim, z_dim, h_dim, action_dim, drop)
 
         self.register_buffer('a_max', torch.as_tensor(max_action, dtype=torch.float32))
         self.std = 1/math.e
         self.register_buffer('N', torch.empty((q_dist, action_dim)))
 
 
-        self.critic = Critic(state_dim + z_dim + action_dim, h_dim, q_dist, drop)
+        self.critic = Critic(state_dim, action_dim, z_dim, h_dim, q_dist, drop)
 
         
         indexes = torch.arange(0, q_dist, 1)/q_dist
-        weights = torch.exp(-(torch.abs(1-phi/2-indexes)/phi_)**(3*math.e))
+        weights = torch.exp(-(torch.abs(1-phi/2-indexes)/phi_)**8)
         self.probs = nn.Parameter(data= weights/torch.sum(weights), requires_grad=False)
 
         self.alpha = alpha
@@ -97,43 +130,39 @@ class ActorCritic(jit.ScriptModule):
         self.register_buffer('q_ema', torch.zeros(1))
 
 
+
     @jit.script_method
     def actor_soft(self, state):
-        A, S, B = self.actor(self.fe.sz(state))
+        A, S, B = self.actor(self.critic.fe.sz(state))
         return self.a_max * torch.tanh(S * A + self.N), S, B
 
 
     @jit.script_method
     def critic_soft(self, state, action):
-        q =  self.critic(self.fe.sza(state, action))
+        q =  self.critic(state, action)
         q_soft = (self.probs * q.sort(dim=-1)[0]).sum(dim=-1, keepdim=True)
         q_soft_detached = q_soft.detach()
         self.q_ema.mul_(self.alpha).add_(q_soft_detached.mean(), alpha=self._alpha)
-        return  q_soft, q_soft_detached, self.q_ema.clone()
+        return  q_soft, q_soft_detached, self.q_ema.clone()#, q.std(dim=-1, keepdim=True)
 
     # helper functions ===========================================================
 
     @jit.script_method
     def actor_play(self, state, active:float = 1.0, test:float=0.0):
-        A, S, B = self.actor(self.fe.sz(state))
+        A, S, B = self.actor(self.critic.fe.sz(state))
         self.N.normal_(0.0, 1.0).clamp_(-math.e, math.e).mul_(self.std)
         return self.a_max * torch.tanh(active * S * A + (1.0-test) * self.N[0:1])
 
 
     @jit.script_method
-    def critic_direct(self, state, action):
-        return self.critic(self.fe.sza(state, action))
-        
-
-
-    @jit.script_method
     def critic_info(self, state, action):
-        q =  self.critic(self.fe.sza(state, action))
+        q =  self.critic(state, action)
         q_std = q.std(dim=-1, keepdim=True)/q.detach().pow(2).mean(dim=-1, keepdim=True).sqrt()
         return self.q_ema.clone(), q_std
-    
-    # ============================================================
 
+
+    
+    
 
 class Nets(jit.ScriptModule):
     def __init__(self, state_dim, action_dim, h_dim, alpha, tau, q_dist, batch_size, max_action, capacity, learning_rate, device):
@@ -171,8 +200,6 @@ class Nets(jit.ScriptModule):
         for target_param, param in zip(self.target.critic.parameters(), self.online.critic.parameters()):
             target_param.lerp_(param, self.tau)
 
-        for target_param, param in zip(self.target.fe.parameters(), self.online.fe.parameters()):
-            target_param.lerp_(param, self.tau)
 
 
     @jit.script_method
@@ -186,10 +213,10 @@ class Nets(jit.ScriptModule):
 
         sw_and_beta_loss, sw_value = self.sw(next_scale, next_beta)
         q_target = reward + not_done_gamma * (q_next_target_value - sw_value)
-        q_pred = self.online.critic_direct(state, action)
+        q_pred, r_pred = self.online.critic.direct(state, action)
 
 
-        net_loss = self.rehse(q_pred-q_target) - self.rehae((q_next_target - q_next_ema)/q_next_ema.abs()) + sw_and_beta_loss
+        net_loss = self.rehse(r_pred-reward) + self.rehse(q_pred-q_target) - self.rehae((q_next_target - q_next_ema)/q_next_ema.abs()) + sw_and_beta_loss
         net_loss.backward()
 
 
@@ -235,7 +262,7 @@ class Symphony(object):
         self.nets.update()
         self.nets.optimizer.step()
         self.nets.tau_update()
-        
+            
 
 
     def info(self):
@@ -278,7 +305,7 @@ class ReplayBuffer(jit.ScriptModule):
         self.register_buffer("cdf", torch.zeros(self.capacity, dtype=torch.float32, device=self.device))
 
         indexes = torch.arange(0, self.capacity, 1, device=self.device, dtype=torch.float32) / self.capacity
-        weights = torch.exp(-((torch.abs(indexes - phi / 2) / phi_) ** (3*math.e)))
+        weights = torch.exp(-((torch.abs(indexes - phi / 2) / phi_) ** 8))
 
         # Precompute cumulative distribution function once:
         cdf = torch.cumsum(weights, dim=0)
