@@ -5,93 +5,7 @@ import torch.jit as jit
 import torch.optim as optim
 import math
 
-# ========================== ENSEMBLED VERSIONS TO RUN 3 Critics Simultaneusly ------------------------------------
 
-#ReSine Activation Function
-# jit.ScriptModule -> JIT C++ graph
-class EnReSine(jit.ScriptModule):
-    def __init__(self, hidden_dim: int =256, n: int =3):
-        super(EnReSine, self).__init__()
-
-        k = 1.0 / math.sqrt(hidden_dim)
-        # Parameter shape: (N, 1, 2 * hidden_dim) for automatic broadcasting over batch
-        initial_weight = 2.0 * k * torch.rand(n, 1, 1) - k
-        self.s = nn.Parameter(data=initial_weight, requires_grad=True)
-        initial_weight = 2.0 * k * torch.rand(n, 1, 1) - k
-        self.b_ = nn.Parameter(data=initial_weight, requires_grad=True)
-
-
-    @jit.script_method
-    def forward(self, x: torch.Tensor):
-        s, b_ = torch.sigmoid(self.s), torch.sigmoid(self.b_)
-        x = s * torch.sin(x/s)
-        return x * torch.sigmoid(x/(b_*s))
-
-
-
-
-class EnLinear(jit.ScriptModule):
-    def __init__(self, in_features: int, out_features: int, n: int = 3):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(n, in_features, out_features))
-        self.bias = nn.Parameter(torch.empty(n, 1, out_features))
-
-        bound = 1.0 / math.sqrt(in_features)
-        for i in range(n):
-            nn.init.kaiming_uniform_(self.weight[i], a=math.sqrt(5))
-            nn.init.uniform_(self.bias[i], -bound, bound)
-
-    @jit.script_method
-    def forward(self, x):
-        # x: (n, batch, in_features)
-        return torch.baddbmm(self.bias, x, self.weight)
-
-
-class EnLayerNorm(jit.ScriptModule):
-    def __init__(
-        self,
-        normalized_shape: int,
-        n: int = 3,
-        eps: float = 1e-5,
-    ):
-        super(EnLayerNorm, self).__init__()
-        self.normalized_shape = normalized_shape
-        self.n = n
-        self.eps = eps
-
-        self.weight = nn.Parameter(torch.ones(n, 1, normalized_shape))
-        self.bias = nn.Parameter(torch.zeros(n, 1, normalized_shape))
-
-    @jit.script_method
-    def forward(self, x: torch.Tensor):
-
-        mean = x.mean(dim=-1, keepdim=True)
-        var = x.var(dim=-1, unbiased=False, keepdim=True)
-        x_norm = (x - mean) / torch.sqrt(var + self.eps)
-        return x_norm * self.weight + self.bias
-
-
-
-class HolyTrinity(jit.ScriptModule):
-    def __init__(self, f_in: int, h_dim: int, f_out: int, drop: bool):
-        super().__init__()
-        
-        self.ffw = nn.Sequential(
-            EnLinear(f_in, h_dim),
-            EnLayerNorm(h_dim),
-            EnLinear(h_dim, h_dim),
-            EnReSine(h_dim),
-            EnLinear(h_dim, h_dim),
-            GradientDropout(drop),
-            EnLinear(h_dim, f_out)
-        )
-
-    @jit.script_method
-    def forward(self, x):
-        return self.ffw(x)
-
-
-# ===========================================================================================
 
 class Adam(optim.Optimizer):
     def __init__(self, params, lr=3e-4, weight_decay=0.01, betas=(0.9, 0.999), eps=1e-8):
@@ -168,23 +82,23 @@ class ReHAE(jit.ScriptModule):
 
 
 
-
 #ReSine Activation Function
 # jit.ScriptModule -> JIT C++ graph
 class ReSine(jit.ScriptModule):
     def __init__(self, hidden_dim=256):
         super(ReSine, self).__init__()
+
+
         k = 1.0 / math.sqrt(hidden_dim)
-        # Parameter shape: (N, 1, 2 * hidden_dim) for automatic broadcasting over batch
-        initial_weight = 2.0 * k * torch.rand(1, 1) - k
-        self.s = nn.Parameter(data=initial_weight, requires_grad=True)
-        initial_weight = 2.0 * k * torch.rand(1, 1) - k
-        self.b_ = nn.Parameter(data=initial_weight, requires_grad=True)
+        initial_weight = 2.0 * k * torch.rand(1, hidden_dim) - k
+        self.h = nn.Parameter(data=initial_weight, requires_grad=True)
+        self.ffw = nn.Linear(hidden_dim, 2*hidden_dim)
+
 
     @jit.script_method
     def forward(self, x: torch.Tensor):
-        s, b_ = torch.sigmoid(self.s), torch.sigmoid(self.b_)
-        x = s * torch.sin(x/s)
+        s, b_ = torch.sigmoid(self.ffw(self.h)).chunk(2, dim=-1)
+        x = s*torch.sin(x/s)
         return x * torch.sigmoid(x/(b_*s))
 
 
@@ -252,16 +166,46 @@ class FourierSeries(jit.ScriptModule):
 
 
 
-
-class FeedForward(jit.ScriptModule):
-    def __init__(self, f_in, h_dim, f_out, drop):
+class LayerNormFrame(jit.ScriptModule):
+    def __init__(self, f_in, h_dim):
         super().__init__()
 
 
         self.ffw = nn.Sequential(
             nn.Linear(f_in, h_dim),
-            nn.LayerNorm(h_dim),
-            nn.Linear(h_dim, h_dim),
+            nn.LayerNorm(h_dim)
+        )
+
+
+    @jit.script_method
+    def forward(self, x):
+        return self.ffw(x)
+
+
+class GradientDropoutFrame(jit.ScriptModule):
+    def __init__(self, drop, h_dim, f_out):
+        super().__init__()
+
+
+        self.ffw = nn.Sequential(
+            GradientDropout(drop),
+            nn.Linear(h_dim, f_out)
+        )
+
+
+    @jit.script_method
+    def forward(self, x):
+        return self.ffw(x)
+
+
+
+
+class FeedForward(jit.ScriptModule):
+    def __init__(self, f_in, h_dim, f_out, drop):
+        super().__init__()
+
+        self.ffw = nn.Sequential(
+            nn.Linear(f_in, h_dim),
             ReSine(h_dim),
             nn.Linear(h_dim, h_dim),
             GradientDropout(drop),
@@ -273,4 +217,51 @@ class FeedForward(jit.ScriptModule):
     def forward(self, x):
         return self.ffw(x)
 
-import mpmath
+# ========================== ENSEMBLED VERSIONS TO RUN 3 Critics Simultaneusly ------------------------------------
+
+
+
+class EnLinear(jit.ScriptModule):
+    def __init__(self, in_features: int, out_features: int, n: int = 3):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(n, in_features, out_features))
+        self.bias = nn.Parameter(torch.empty(n, 1, out_features))
+
+        bound = 1.0 / math.sqrt(in_features)
+        for i in range(n):
+            nn.init.kaiming_uniform_(self.weight[i], a=math.sqrt(5))
+            nn.init.uniform_(self.bias[i], -bound, bound)
+
+    @jit.script_method
+    def forward(self, x):
+        # x: (n, batch, in_features)
+        return torch.baddbmm(self.bias, x, self.weight)
+
+
+
+class HolyTrinity(jit.ScriptModule):
+    def __init__(self, f_in: int, h_dim: int, f_out: int, drop: bool):
+        super().__init__()
+
+
+        self.ffw = nn.Sequential(
+            EnLinear(f_in, h_dim),
+            ReSine(h_dim),
+            EnLinear(h_dim, h_dim),
+            GradientDropout(drop),
+            EnLinear(h_dim, f_out),
+        )
+
+
+
+    @jit.script_method
+    def forward(self, x):
+        x3d = x.unsqueeze(0).expand(3, -1, -1)
+        # (3, batch, q_nodes) -> (batch, 3, q_nodes) -> (batch, q_dist)
+        return self.ffw(x3d).transpose(0, 1).reshape(x.size(0), -1)
+
+
+  
+
+
+# ===========================================================================================
