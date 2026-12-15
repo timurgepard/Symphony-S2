@@ -188,7 +188,7 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
 
     for episode in range(start_episode, episodes+1):
 
-        if total_steps>=3000000: break
+        if total_steps>=5000000: break
 
         Return = 0.0     
         state = env.reset()[0]
@@ -212,7 +212,7 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
                 
                 print("start testing")
                 stage_test = {"exploration": False, "training": False, "testing": True}
-                test_return = sim_loop(env_test, 25, stage_test, algo, [], [], total_steps=0, limit_steps=limit_test)
+                test_return = sim_loop(env_test, 10, stage_test, algo, [], [], total_steps=0, limit_steps=limit_test)
                 log_file.write(str(total_steps) + "," + str(round(test_return, 2)) + "\n")
                 print("end of testing")
 
@@ -221,19 +221,6 @@ def sim_loop(env, episodes, stage, algo, episode_return, episode_steps, total_st
             next_state, reward, done, truncated, info = env.step(action)
             if not stage["testing"]: algo.nets.replay_buffer.add(state, action, reward, next_state, done)
             if stage["training"]: algo.update()
-            """
-            action = algo.select_action(state,  active=True, test=stage["testing"]) 
-            t0 = time.perf_counter()
-            next_state, reward, done, truncated, info = env.step(action)
-            t_env = time.perf_counter()
-
-            if not stage["testing"]: algo.nets.replay_buffer.add(state, action, reward, next_state, done)
-            t_rb = time.perf_counter()
-
-            if stage["training"]: algo.update()
-            t_gpu = time.perf_counter()
-            print(f"Env: {(t_env - t0)*1000:.2f}ms | Buffer: {(t_rb - t_env)*1000:.2f}ms | Train: {(t_gpu - t_rb)*1000:.2f}ms")  
-            """
 
             Return += reward
             if done: break
