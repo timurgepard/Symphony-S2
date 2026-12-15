@@ -29,9 +29,9 @@ class FeatureExtractor(jit.ScriptModule):
 
         self.f = FourierSeries(h_dim, h_dim, z_dim)
 
-        self.f_out = GradientDropoutFrame(drop, z_dim, 1)
+        self.f_out = GradientDropoutFrame(drop, z_dim, 2)
 
-        
+
 
 
     @jit.script_method
@@ -143,7 +143,7 @@ class ActorCritic(jit.ScriptModule):
         q_soft = (self.probs * q.sort(dim=-1)[0]).sum(dim=-1, keepdim=True)
         q_soft_detached = q_soft.detach()
         self.q_ema.mul_(self.alpha).add_(q_soft_detached.mean(), alpha=self._alpha)
-        return  q_soft, q_soft_detached, self.q_ema.clone()#, q.std(dim=-1, keepdim=True)
+        return  q_soft, q_soft_detached, self.q_ema.clone(), q_soft_detached.std(dim=-1, keepdim=True)
 
     # helper functions ===========================================================
 
@@ -208,15 +208,16 @@ class Nets(jit.ScriptModule):
         state, action, reward, next_state, not_done_gamma = self.replay_buffer.sample()
 
         next_action, next_scale, next_beta = self.online.actor_soft(next_state)
-        q_next_target, q_next_target_value, q_next_ema = self.target.critic_soft(next_state, next_action)
+        q_next_target, q_next_target_value, q_next_ema, q_next_std = self.target.critic_soft(next_state, next_action)
 
 
         sw_and_beta_loss, sw_value = self.sw(next_scale, next_beta)
         q_target = reward + not_done_gamma * (q_next_target_value - sw_value)
-        q_pred, r_pred = self.online.critic.direct(state, action)
+        q_pred, f_pred = self.online.critic.direct(state, action)
 
+        f_target = torch.cat([reward, not_done_gamma], dim=-1)
 
-        net_loss = self.rehse(r_pred-reward) + self.rehse(q_pred-q_target) - self.rehae((q_next_target - q_next_ema)/q_next_ema.abs()) + sw_and_beta_loss
+        net_loss = self.rehse(f_pred-f_target) + self.rehse(q_pred-q_target) - self.rehae((q_next_target - q_next_ema)/q_next_ema.abs()) + sw_and_beta_loss
         net_loss.backward()
 
 
